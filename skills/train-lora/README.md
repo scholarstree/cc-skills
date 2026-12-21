@@ -77,11 +77,11 @@ train.jsonl: 600 rows
   distinct system prompts   599
   distinct labels           568 (most common is 0.8% of rows)
   exact duplicate rows      0
-  label share of characters 6.2%
+  label share of characters 6.0%
   category unit: 120
   ...
 eval.jsonl: 150 rows, 0 also in training, 0 near-duplicates
-prompt fingerprint: 950d761ff6452e7d
+prompt fingerprint: e152dc5b755a9c4d
 OK: wrote train.jsonl.meta.json
 ```
 
@@ -107,7 +107,7 @@ It prints how much of the data is actually trained on before it starts, for exam
 If `prompt.txt` was edited after step 2, it stops:
 
 ```
-STALE: the prompt changed since the dataset was built (fingerprint 950d761ff6452e7d then, 5ca127c170f95f88 now): regenerate the dataset from the current prompt
+STALE: the prompt changed since the dataset was built (fingerprint e152dc5b755a9c4d then, d6c59d5e536308d6 now): regenerate the dataset from the current prompt
 FAILED: not training on a stale dataset. Fix the above, or pass --allow-stale to override
 ```
 
@@ -177,16 +177,21 @@ lora-runs/
 ```
 
 **Scoring.** No judge model is used. When the label is JSON, the answer is parsed and compared
-by value, so key order and spacing don't matter, but a missing or extra key does. A code fence
-or a `<think>` block around the answer is removed first. Requests that fail are counted
+by value, so key order and spacing don't matter, but a missing or extra key does. `true` and `1` are different values. A code fence
+(multi-line or on one line) or a `<think>` block around the answer is removed first. Requests that fail are counted
 separately and left out of the accuracy.
 
 **Comparing.** `--compare` matches rows by id and reports which were fixed and which regressed.
 The p-value is an exact two-sided sign test on the rows that changed. Above 0.05, treat the two
 models as tied on this eval set.
 
-**API keys.** If the endpoint needs a key, put it in the `OPENAI_API_KEY` environment variable
-(or name another with `--api-key-env`). It is never written to a file or printed.
+**API keys.** No key is sent unless you name the environment variable that holds it, e.g.
+`--api-key-env MY_SERVER_KEY`. So a key kept in the environment for another service never goes to
+the endpoint by accident. The key is never written to a file or printed.
+
+**Results are never overwritten.** Each scoring run gets its own folder; two runs of the same
+model in the same second get `-2`, `-3` suffixes. With `--out`, a folder that already holds a
+`results.json` is refused.
 
 ## What the checks catch
 
@@ -202,7 +207,8 @@ models as tied on this eval set.
 | More than 5% exact duplicate rows | warning |
 | A category has fewer than 5 rows | warning |
 | No `--prompt-file` given | warning |
-| Dataset edited after the check, or prompt changed since (at training time) | refuses to train, exit 4 |
+| Repeated row ids in the eval set | error (rows are compared by id) |
+| Dataset edited after the check, prompt file changed since the check, or the check and training given different `--prompt-file` sets | refuses to train, exit 4 |
 | A row longer than `--max-len` tokens | left out and counted; never cut, since the answer is at the end |
 
 ## Building a dataset
@@ -236,5 +242,10 @@ Generate the held-out set with a different seed and `--avoid train.jsonl`.
 - Text only: no images or audio in the rows.
 - Rows longer than `--max-len` are dropped, not truncated.
 - The near-duplicate check compares word sets, which is weak for very short questions.
-- If PyTorch reports no CUDA GPU on a machine that has one, uv installed a CPU build. Run
-  `train_lora.py` from a Python environment that already has a CUDA build of PyTorch.
+- The prompt check compares the prompt files at check time with the prompt files at training
+  time. It can't tell whether the dataset's rows were really rendered from those files, so
+  regenerate the dataset whenever you change the prompt, then check it again.
+- On Windows the script takes PyTorch's CUDA 12.6 build from download.pytorch.org (PyPI's
+  Windows wheels are CPU-only); this has been resolved but not run. If PyTorch still reports no
+  CUDA GPU, run `train_lora.py` from a Python environment that already has a CUDA build.
+- On GPUs without bfloat16 (T4, V100) training runs in float16 with loss scaling; not yet run.

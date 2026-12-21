@@ -1,6 +1,6 @@
 ---
 name: train-lora
-description: Fine-tune a small open model with a LoRA adapter for one narrow task, and prove the result with numbers - check the dataset, lock it to the prompt it was built from, train with the loss on the answers only, score base and adapter on the same held-out set, compare row by row, keep a ledger of every run. Use when the user wants to fine-tune or train a LoRA / QLoRA adapter, replace a large model with a smaller one for a task, check a fine-tuning dataset (JSONL), evaluate or compare adapters, or asks "is my adapter better than the base model".
+description: Fine-tune a small open model with a LoRA adapter for one narrow task, and prove the result with numbers - check the dataset, fingerprint the prompt files it was built from, train with the loss on the answers only, score base and adapter on the same held-out set, compare row by row, keep a ledger of every run. Use when the user wants to fine-tune or train a LoRA / QLoRA adapter, replace a large model with a smaller one for a task, check a fine-tuning dataset (JSONL), evaluate or compare adapters, or asks "is my adapter better than the base model".
 argument-hint: <what to do> [dataset.jsonl] [base model]
 allowed-tools: Bash(uv run:*)
 ---
@@ -102,7 +102,11 @@ Report fixed, regressed and net, per category, and the p-value. Read the regress
 - **Never report an improvement the comparison calls chance.** When `--compare` says the
   difference could be chance, say exactly that.
 - **Compare only like with like:** same eval file, same prompt. `runs.py` notes when recorded
-  scores come from different eval files or prompts.
+  scores come from different eval files, or adapters were trained against different prompts.
+- **Regenerate the dataset after any prompt change**, then check it again: the stale check sees
+  that the prompt files changed, not whether the rows were really rendered from them.
+- **API keys:** pass `--api-key-env VAR` only when the endpoint needs a key; without it no key
+  is sent. Never point it at a variable holding a key for a different service.
 - **Never weaken the eval to raise a score.** If a label is wrong, fix the label and re-score
   every model, including the baseline.
 - **Don't train what code can do.** Casing, separators, sorting, unit conversion and other

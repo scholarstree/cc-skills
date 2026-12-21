@@ -102,7 +102,8 @@ def load_rows(path: Path, report: Report | None = None) -> list[Row]:
             raise ValueError(text)
         report.error(text)
 
-    with open(path, encoding="utf-8") as handle:
+    # utf-8-sig: Notepad and PowerShell start UTF-8 files with a byte-order mark.
+    with open(path, encoding="utf-8-sig") as handle:
         for line_no, line in enumerate(handle, 1):
             if not line.strip():
                 continue
@@ -139,11 +140,11 @@ def load_rows(path: Path, report: Report | None = None) -> list[Row]:
             rows.append(row)
     repeated = sum(1 for count in seen_ids.values() if count > 1)
     if repeated and report is not None:
-        report.stats["repeated_ids"] = repeated
+        report.stats.setdefault("repeated_ids", {})[str(path)] = repeated
     return rows
 
 
-_WORD = re.compile(r"[a-z0-9]+")
+_WORD = re.compile(r"[^\W_]+")  # letters and digits in any script, not only ASCII
 
 
 def _tokens(text: str) -> frozenset[str]:
@@ -298,5 +299,10 @@ def staleness(dataset: Path, prompt_files: list[Path], keys: list[str]) -> list[
     elif recorded and not current:
         reasons.append(
             "the dataset was checked with --prompt-file but none was given now, so the prompt cannot be compared"
+        )
+    elif current and not recorded:
+        reasons.append(
+            "the dataset was checked without --prompt-file, so it cannot be matched to the prompt given now: "
+            "run check_dataset.py again with the same --prompt-file"
         )
     return reasons

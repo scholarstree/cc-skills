@@ -48,6 +48,10 @@ def main() -> int:
     data.check_rows(train, report, json_output=args.json_output)
     if args.evaluation:
         evaluation = data.load_rows(args.evaluation, report)
+        repeated = (report.stats.get("repeated_ids") or {}).get(str(args.evaluation))
+        if repeated:
+            report.error(f"{repeated} row id(s) appear more than once in the eval set; rows are compared by id, "
+                         "so remove the duplicate rows or give each row a unique 'id'")
         if args.json_output:
             bad = [row.line for row in evaluation if not data._parses_as_json(row.answer)]
             if bad:

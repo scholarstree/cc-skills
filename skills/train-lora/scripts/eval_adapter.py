@@ -32,14 +32,17 @@ from lorakit import EXIT_BAD_ARGS, EXIT_FAILED, EXIT_OK, utf8_stdio  # noqa: E40
 from lorakit import data, ledger, score  # noqa: E402
 
 
-def ask(endpoint: str, api_key: str, model: str, messages: list[dict], max_tokens: int,
+def ask(endpoint: str, api_key: str | None, model: str, messages: list[dict], max_tokens: int,
         temperature: float, timeout: float, extra: dict) -> str:
     body = {"model": model, "messages": messages, "max_tokens": max_tokens,
             "temperature": temperature, **extra}
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(
         endpoint.rstrip("/") + "/chat/completions",
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -67,7 +70,29 @@ def run_eval(args) -> int:
         return EXIT_FAILED
     if args.limit:
         rows = rows[:args.limit]
-    api_key = os.environ.get(args.api_key_env, "") or "none"
+    if not rows:
+        print(f"FAILED: {args.evaluation.name} has no rows")
+        return EXIT_FAILED
+    repeated = score.repeated_ids([{"id": row.id} for row in rows])
+    if repeated:
+        # Rows are matched by id in --compare; a repeated id would merge two rows.
+        print(f"FAILED: {len(repeated)} row id(s) appear more than once in {args.evaluation.name}, e.g. {repeated[0]}. "
+              "Remove the duplicate rows or give each row a unique 'id'")
+        return EXIT_FAILED
+    if args.match == "json":
+        bad = [row.line for row in rows if not score.parses_as_json(row.answer)]
+        if bad:
+            print(f"FAILED: --match json, but {len(bad)} label(s) are not valid JSON, first at line {bad[0]}")
+            return EXIT_BAD_ARGS
+
+    # The key is sent only when the user names the variable that holds it, so a key kept in the
+    # environment for another service never goes to an endpoint it was not meant for.
+    api_key = None
+    if args.api_key_env:
+        api_key = os.environ.get(args.api_key_env)
+        if not api_key:
+            print(f"FAILED: --api-key-env {args.api_key_env}, but that environment variable is empty or not set")
+            return EXIT_BAD_ARGS
 
     def one(row: data.Row) -> dict:
         started = time.monotonic()
@@ -78,20 +103,25 @@ def run_eval(args) -> int:
                       args.temperature, args.timeout, extra)
             result["got"] = got
             result["seconds"] = round(time.monotonic() - started, 3)
-            result["correct"] = score.matches(row.answer, got, args.match, args.unordered_lists)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:200]
             result["error"] = f"HTTP {exc.code}: {detail}"
+            return result
         except Exception as exc:  # a timeout or a malformed reply is a failed row, not a wrong answer
             result["error"] = f"{type(exc).__name__}: {exc}"
+            return result
+        # Outside the try: a scoring problem is a bug to surface, not a failed request.
+        result["correct"] = score.matches(row.answer, got, args.match, args.unordered_lists)
         return result
 
     with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
         results = list(pool.map(one, rows))
 
     summary = score.summarise(results)
-    out_dir = args.out or (args.runs_dir / "evals" / f"{_safe(args.model)}-{time.strftime('%Y%m%d-%H%M%S')}")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = _new_results_dir(args)
+    if out_dir is None:
+        print(f"FAILED: {args.out / 'results.json'} already exists; earlier results are never overwritten")
+        return EXIT_BAD_ARGS
     out_file = out_dir / "results.json"
     eval_sha = data.sha256_file(args.evaluation)
     out_file.write_text(json.dumps({
@@ -133,7 +163,11 @@ def run_compare(before_path: Path, after_path: Path, show: int) -> int:
     after = json.loads(after_path.read_text(encoding="utf-8"))
     if before.get("eval_sha256") != after.get("eval_sha256"):
         print("WARNING: the two runs used different eval files; only rows with the same id are compared")
-    diff = score.compare(before, after)
+    try:
+        diff = score.compare(before, after)
+    except ValueError as exc:
+        print(f"FAILED: {exc}")
+        return EXIT_FAILED
     n = diff["shared_rows"]
     if n == 0:
         print("FAILED: the two result files share no rows")
@@ -172,6 +206,25 @@ def _one_line(text: str, width: int = 110) -> str:
     return text if len(text) <= width else text[:width - 3] + "..."
 
 
+def _new_results_dir(args) -> Path | None:
+    """A folder no earlier run has used, so a later (even failed) run never replaces a result."""
+    if args.out:
+        if (args.out / "results.json").exists():
+            return None
+        args.out.mkdir(parents=True, exist_ok=True)
+        return args.out
+    stem = args.runs_dir / "evals" / f"{_safe(args.model)}-{time.strftime('%Y%m%d-%H%M%S')}"
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    for n in range(1, 1000):
+        candidate = stem if n == 1 else stem.with_name(f"{stem.name}-{n}")
+        try:
+            candidate.mkdir()  # atomic: two runs started together get different folders
+            return candidate
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"could not find a free results folder next to {stem}")
+
+
 def _safe(name: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
 
@@ -182,8 +235,9 @@ def main() -> int:
     parser.add_argument("--model", help="model or adapter name as the endpoint lists it")
     parser.add_argument("--eval", type=Path, dest="evaluation", help="held-out set (chat-format JSONL)")
     parser.add_argument("--endpoint", default="http://localhost:8000/v1", help="OpenAI-compatible base URL")
-    parser.add_argument("--api-key-env", default="OPENAI_API_KEY",
-                        help="environment variable holding the API key, if the endpoint needs one")
+    parser.add_argument("--api-key-env", default=None, metavar="VAR",
+                        help="environment variable holding the API key, if the endpoint needs one "
+                             "(no key is sent unless this is given)")
     parser.add_argument("--match", choices=["auto", "json", "text"], default="auto")
     parser.add_argument("--unordered-lists", action="store_true",
                         help="treat JSON lists as sets (order does not matter)")

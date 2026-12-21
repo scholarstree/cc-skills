@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,11 +25,17 @@ def read(runs_dir: Path) -> list[dict]:
     path = runs_dir / LEDGER
     if not path.is_file():
         return []
-    entries = []
+    entries, broken = [], 0
     with open(path, encoding="utf-8") as handle:
         for line in handle:
-            if line.strip():
+            if not line.strip():
+                continue
+            try:
                 entries.append(json.loads(line))
+            except json.JSONDecodeError:  # e.g. a line cut short when a process was killed
+                broken += 1
+    if broken:
+        print(f"WARNING: skipped {broken} unreadable line(s) in {path}", file=sys.stderr)
     return entries
 
 

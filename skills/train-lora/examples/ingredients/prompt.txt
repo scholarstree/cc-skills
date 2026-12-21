@@ -6,7 +6,7 @@ Output exactly one JSON object with these keys and nothing else:
   "item": the ingredient, without the amount, the unit, or any preparation note
 
 Rules:
-1. Write fractions and mixed numbers as decimals: "1/2" is 0.5, "1 1/2" is 1.5.
+1. Write fractions and mixed numbers as decimals, rounded to 3 places: "1/2" is 0.5, "1 1/2" is 1.5, "1/3" is 0.333.
 2. Allowed units: {units}. A word that is not in this list is part of the item, not a unit.
 3. Leave out preparation notes and vague amounts: "(large)", "finely chopped", "to taste", "some", "a little", "for serving".
 4. A number that is part of the ingredient's name stays in the item: "2 cans 7-spice blend" has quantity 2.

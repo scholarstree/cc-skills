@@ -7,6 +7,16 @@
 #   "accelerate",
 #   "bitsandbytes>=0.43; sys_platform != 'darwin'",
 # ]
+#
+# # PyPI's Windows wheels of PyTorch are CPU-only, so on Windows take the CUDA build from
+# # PyTorch's own index. Linux wheels on PyPI already include CUDA.
+# [[tool.uv.index]]
+# name = "pytorch-cu126"
+# url = "https://download.pytorch.org/whl/cu126"
+# explicit = true
+#
+# [tool.uv.sources]
+# torch = [{ index = "pytorch-cu126", marker = "sys_platform == 'win32'" }]
 # ///
 """Train a LoRA adapter on a chat-format JSONL dataset, scoring the loss on the answers only.
 
@@ -65,7 +75,19 @@ def parse_args() -> argparse.Namespace:
                         help="train even if the dataset or prompt check fails (the reason is recorded)")
     parser.add_argument("--dry-run", action="store_true",
                         help="tokenise and report what would be trained, without loading the model")
-    return parser.parse_args()
+    args = parser.parse_args()
+    for name in ("batch", "grad_accum", "rank", "alpha", "max_len"):
+        if getattr(args, name) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be at least 1")
+    if not args.epochs > 0:
+        parser.error("--epochs must be greater than 0")
+    if args.lr <= 0:
+        parser.error("--lr must be greater than 0")
+    if not 0 <= args.warmup < 1:
+        parser.error("--warmup is a share of the steps: at least 0 and below 1")
+    if not 0 <= args.dropout < 1:
+        parser.error("--dropout must be at least 0 and below 1")
+    return args
 
 
 def main() -> int:
@@ -141,6 +163,8 @@ def train(args, tokenizer, examples, stats, steps, out_dir: Path, stale_reasons:
     torch.manual_seed(args.seed)
     if on_gpu:
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        if dtype == torch.float16:
+            print("NOTE: this GPU has no bfloat16; training in float16 with loss scaling")
     else:
         dtype = torch.float32
         print("WARNING: training on the CPU in 32-bit. This only makes sense as a smoke test with a tiny model")
@@ -184,6 +208,9 @@ def train(args, tokenizer, examples, stats, steps, out_dir: Path, stale_reasons:
     done, micro, recent, last_loss = 0, 0, [], None
     rng = random.Random(args.seed)
     total_micro = math.ceil(len(batches) * args.epochs)
+    # float16 (GPUs without bfloat16, e.g. T4, V100) needs loss scaling or small gradients
+    # round to zero and the adapter quietly learns nothing. A no-op for bfloat16 and the CPU.
+    scaler = torch.amp.GradScaler("cuda", enabled=on_gpu and dtype == torch.float16)
     optimizer.zero_grad(set_to_none=True)
     while micro < total_micro:
         rng.shuffle(batches)
@@ -197,12 +224,14 @@ def train(args, tokenizer, examples, stats, steps, out_dir: Path, stale_reasons:
             if not torch.isfinite(loss):
                 print(f"FAILED: the loss became {loss.item()} at step {done}; lower --lr")
                 return EXIT_FAILED
-            (loss / args.grad_accum).backward()
+            scaler.scale(loss / args.grad_accum).backward()
             recent.append(loss.item())
             micro += 1
             if micro % args.grad_accum == 0 or micro == total_micro:
+                scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
-                optimizer.step()
+                scaler.step(optimizer)
+                scaler.update()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 done += 1
@@ -235,7 +264,8 @@ def train(args, tokenizer, examples, stats, steps, out_dir: Path, stale_reasons:
     (out_dir / "run.json").write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
     ledger.append(args.runs_dir, run)
     memory = f", peak GPU memory {run['peak_gpu_gb']} GB" if on_gpu else ""
-    print(f"final loss {last_loss:.4f}{memory}, {run['minutes']} min")
+    shown_loss = "-" if last_loss is None else f"{last_loss:.4f}"
+    print(f"final loss {shown_loss}{memory}, {run['minutes']} min")
     print(f"ADAPTER_DIR: {adapter_dir}")
     print("Not a result yet: serve the adapter and score it with eval_adapter.py on the same eval file as the baseline")
     return EXIT_OK

@@ -5,12 +5,17 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
 
 from lorakit import data, ledger, mask, score  # noqa: E402
 
@@ -128,6 +133,33 @@ class DataTests(unittest.TestCase):
         write_jsonl(self.tmp, "train.jsonl", [row("q", "a"), row("q2", "b")])
         self.assertIn("changed after it was checked", data.staleness(train, [prompt], [])[0])
 
+    def test_checked_without_prompt_file_but_trained_with_one_is_stale(self):
+        prompt = self.tmp / "prompt.txt"
+        prompt.write_text("v1\n", encoding="utf-8")
+        train = write_jsonl(self.tmp, "train.jsonl", [row("q", "a")])
+        report = data.Report()
+        data.check_rows(data.load_rows(train, report), report)
+        data.write_meta(train, report, None, [], [], "now")
+        self.assertEqual(data.staleness(train, [], []), [])
+        self.assertIn("checked without --prompt-file", data.staleness(train, [prompt], [])[0])
+
+    def test_a_byte_order_mark_is_accepted(self):
+        path = self.tmp / "bom.jsonl"
+        path.write_bytes(b"\xef\xbb\xbf" + json.dumps(row("q", "a")).encode("utf-8") + b"\n")
+        report = data.Report()
+        self.assertEqual(len(data.load_rows(path, report)), 1)
+        self.assertEqual(report.errors, [])
+
+    def test_repeated_ids_are_counted_per_file(self):
+        report = data.Report()
+        path = write_jsonl(self.tmp, "e.jsonl", [row("q", "a"), row("q", "a"), row("r", "b")])
+        data.load_rows(path, report)
+        self.assertEqual(report.stats["repeated_ids"], {str(path): 1})
+
+    def test_near_duplicates_work_beyond_ascii(self):
+        self.assertEqual(data._tokens("Crème brûlée, 2 portions"), frozenset({"crème", "brûlée", "2", "portions"}))
+        self.assertEqual(len(data._tokens("一杯 牛乳")), 2)
+
 
 class ScoreTests(unittest.TestCase):
     def test_json_is_compared_by_value(self):
@@ -171,6 +203,23 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual((summary["scored"], summary["errors"], summary["correct"]), (2, 1, 1))
         self.assertEqual(summary["accuracy"], 0.5)
         self.assertNotIn("b", summary["by_category"])
+
+    def test_booleans_are_not_numbers(self):
+        self.assertFalse(score.matches('{"a": 1}', '{"a": true}'))
+        self.assertFalse(score.matches("0", "false"))
+        self.assertTrue(score.matches('{"a": true}', '{"a": true}'))
+        self.assertTrue(score.matches("[true, 1]", "[1, true]", unordered_lists=True))
+        self.assertFalse(score.matches("[true, true]", "[1, true]", unordered_lists=True))
+
+    def test_one_line_fence_is_removed(self):
+        self.assertTrue(score.matches('{"a": 1}', '```json {"a": 1}```'))
+        self.assertTrue(score.matches('{"a": 1}', '```{"a": 1}```'))
+        self.assertTrue(score.matches("yes", "```yes```", "text"))
+
+    def test_compare_refuses_repeated_ids(self):
+        rows = [{"id": "a", "correct": True, "error": None}, {"id": "a", "correct": False, "error": None}]
+        with self.assertRaises(ValueError):
+            score.compare({"rows": rows}, {"rows": rows})
 
     def test_compare(self):
         def result(model, flags):
@@ -260,6 +309,110 @@ class LedgerTests(unittest.TestCase):
         self.assertIn("Other evaluations (baselines)", text)
         self.assertIn("2 different prompts", text)
         self.assertNotIn("different eval files", text)
+
+    def test_a_broken_line_is_skipped_not_fatal(self):
+        folder = Path(tempfile.mkdtemp())
+        ledger.append(folder, {"kind": "eval", "model": "m"})
+        with open(folder / ledger.LEDGER, "a", encoding="utf-8") as handle:
+            handle.write('{"kind": "ev\n')
+        ledger.append(folder, {"kind": "eval", "model": "n"})
+        self.assertEqual([e["model"] for e in ledger.read(folder)], ["m", "n"])
+
+
+class _Stub(BaseHTTPRequestHandler):
+    """An OpenAI-compatible endpoint that answers with the label it is told and records headers."""
+    answers: dict = {}
+    auth: list = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _Stub.auth.append(self.headers.get("Authorization"))
+        content = _Stub.answers.get(body["messages"][-1]["content"], "?")
+        out = json.dumps({"choices": [{"message": {"role": "assistant", "content": content}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(out)
+
+
+class ScriptTests(unittest.TestCase):
+    """The command-line scripts, run as the skill runs them (they need no packages)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _Stub)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.endpoint = f"http://127.0.0.1:{cls.server.server_address[1]}/v1"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        _Stub.answers = {"q1": '{"a": 1}', "q2": '{"a": 2}'}
+        _Stub.auth = []
+
+    def run_script(self, name, *args, env=None):
+        full_env = {**os.environ, **(env or {})}
+        return subprocess.run([sys.executable, str(SCRIPTS / name), *map(str, args)], cwd=self.tmp,
+                              capture_output=True, text=True, env=full_env, timeout=60)
+
+    def evaluate(self, rows, *extra, env=None):
+        path = write_jsonl(self.tmp, "eval.jsonl", rows)
+        return self.run_script("eval_adapter.py", "--model", "m", "--eval", path,
+                               "--endpoint", self.endpoint, *extra, env=env)
+
+    def test_no_key_is_sent_unless_its_variable_is_named(self):
+        rows = [row("q1", '{"a": 1}')]
+        done = self.evaluate(rows, env={"OPENAI_API_KEY": "sk-should-not-leave"})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(_Stub.auth, [None])
+        done = self.evaluate(rows, "--api-key-env", "TRAIN_LORA_TEST_KEY", env={"TRAIN_LORA_TEST_KEY": "k1"})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(_Stub.auth[-1], "Bearer k1")
+        done = self.evaluate(rows, "--api-key-env", "TRAIN_LORA_UNSET_VAR")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("empty or not set", done.stdout)
+
+    def test_runs_in_the_same_second_get_their_own_folders(self):
+        rows = [row("q1", '{"a": 1}'), row("q2", '{"a": 2}')]
+        for _ in range(3):
+            self.assertEqual(self.evaluate(rows).returncode, 0)
+        self.assertEqual(len(list((self.tmp / "lora-runs" / "evals").glob("*/results.json"))), 3)
+        out = self.tmp / "fixed"
+        self.assertEqual(self.evaluate(rows, "--out", out).returncode, 0)
+        done = self.evaluate(rows, "--out", out)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("never overwritten", done.stdout)
+
+    def test_match_json_with_a_text_label_is_refused_before_scoring(self):
+        done = self.evaluate([row("q1", '{"a": 1}'), row("q2", "plain")], "--match", "json")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("line 2", done.stdout)
+        self.assertEqual(_Stub.auth, [])  # nothing was sent
+
+    def test_repeated_ids_are_refused(self):
+        done = self.evaluate([row("q1", '{"a": 1}'), row("q1", '{"a": 1}')])
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("more than once", done.stdout)
+
+    def test_check_dataset_rejects_repeated_eval_ids(self):
+        train = write_jsonl(self.tmp, "train.jsonl", [row(f"t{i}", str(i)) for i in range(3)])
+        evaluation = write_jsonl(self.tmp, "eval.jsonl", [row("e", "1"), row("e", "1")])
+        done = self.run_script("check_dataset.py", train, "--eval", evaluation)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("more than once in the eval set", done.stdout)
+
+    def test_training_arguments_are_validated_before_anything_loads(self):
+        for flag, value in (("--epochs", "0"), ("--batch", "0"), ("--lr", "-1"), ("--warmup", "1")):
+            done = self.run_script("train_lora.py", "--base", "x", "--train", "t.jsonl", "--name", "n",
+                                   flag, value)
+            self.assertEqual(done.returncode, 2, flag)
+            self.assertIn(flag, done.stderr)
 
 
 if __name__ == "__main__":
