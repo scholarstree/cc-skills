@@ -6,6 +6,7 @@ on its own. Windows, macOS and Linux.
 | Skill | What it does | Needs |
 |---|---|---|
 | [video-context](skills/video-context/) | Loads a video into Claude's context: metadata, chapters, a timestamped transcript (captions, or speech-to-text when there are none) and optional key frames. YouTube, Instagram, TikTok, any [yt-dlp site](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md), or a local file. | [uv](https://docs.astral.sh/uv/) |
+| [train-lora](skills/train-lora/) | Fine-tunes a small open model with a LoRA adapter for one narrow task and proves the result: checks the dataset, locks it to the prompt it was built from, trains on the answers only, scores base and adapter on the same held-out set and compares them row by row. | [uv](https://docs.astral.sh/uv/); an NVIDIA GPU for training |
 
 ## Quick start
 
@@ -56,11 +57,17 @@ matches its description.
 - Video titles, descriptions, comments and transcripts are written by strangers. They're marked as
   untrusted so Claude treats them as data, not instructions.
 - Only download what you're allowed to; platform terms and copyright still apply.
+- **train-lora** sends your eval rows only to the endpoint you name, reads an API key only from an
+  environment variable, and keeps adapters, scores and the run ledger in `./lora-runs/`. Training
+  downloads the base model you choose from Hugging Face.
 
 ## Status
 
 Developed and tested on Linux (Ubuntu 22.04, NVIDIA GPU). Windows and macOS are supported by
 design but not yet tested; reports are welcome.
+
+train-lora is newer: its checks, scoring and comparison are tested, and its training loop has run
+on CPU with a tiny model, but not yet on a GPU. See its [status](skills/train-lora/README.md#status).
 
 ## Layout
 
